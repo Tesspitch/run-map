@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/foundation.dart'; // defaultTargetPlatform
+import 'package:flutter/foundation.dart'; // TargetPlatform
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -17,49 +17,12 @@ class Map01 extends StatelessWidget {
       const MaterialApp(debugShowCheckedModeBanner: false, home: AppMap());
 }
 
-// ไม่ให้ชื่อชนกับ geolocator.ActivityType (iOS)
 enum WorkoutType { run, ride }
 
 class _Sample {
   final LatLng pt;
   final DateTime t;
   _Sample(this.pt, this.t);
-}
-
-/// ===== Kalman filter เบา ๆ เพื่อ smooth พิกัด =====
-class _Kalman2D {
-  double q;
-  _Kalman2D({this.q = 0.00001});
-  bool _init = false;
-  double _xLat = 0, _xLng = 0;
-  double _pLat = 1, _pLng = 1;
-
-  LatLng filter(LatLng z, double accMeters) {
-    final r = (accMeters <= 0 ? 5.0 : accMeters);
-    final r2 = r * r;
-    if (!_init) {
-      _xLat = z.latitude;
-      _xLng = z.longitude;
-      _init = true;
-      return z;
-    }
-    _pLat += q;
-    final kLat = _pLat / (_pLat + r2);
-    _xLat += kLat * (z.latitude - _xLat);
-    _pLat = (1 - kLat) * _pLat;
-
-    _pLng += q;
-    final kLng = _pLng / (_pLng + r2);
-    _xLng += kLng * (z.longitude - _xLng);
-    _pLng = (1 - kLng) * _pLng;
-
-    return LatLng(_xLat, _xLng);
-  }
-
-  void reset() {
-    _init = false;
-    _pLat = _pLng = 1;
-  }
 }
 
 class AppMap extends StatefulWidget {
@@ -70,16 +33,18 @@ class AppMap extends StatefulWidget {
 
 class _AppMapState extends State<AppMap> {
   late GoogleMapController mapController;
-  final LatLng _fallbackCenter = const LatLng(13.7563, 100.5018); // Bangkok
+  final LatLng _fallbackCenter = const LatLng(13.7563, 100.5018);
 
-  // Initial camera target (โหลดตำแหน่งเราก่อนแสดงแผนที่)
   Future<LatLng>? _initialCameraFuture;
 
-  // Map state
   final Set<Marker> _markers = {};
-  Set<Polyline> _polylines = {}; // <— เปลี่ยนเป็นตัวแปร (ไม่ final) จะได้ใส่ชุดใหม่ได้
-  final MarkerId _runnerId = const MarkerId('runner'); // หมุดปัจจุบัน
-  final MarkerId _startId = const MarkerId('start');   // หมุดเริ่มต้น
+  Set<Polyline> _polylines = {};
+  final MarkerId _runnerId = const MarkerId('runner');
+  final MarkerId _startId = const MarkerId('start');
+  DateTime _lastCameraMoveAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  final bool _drawRealtime = false;        // ไม่วาดเส้นระหว่างวิ่ง
+  final bool _backgroundEnabled = true;    // ติดตามพื้นหลัง
 
   WorkoutType _mode = WorkoutType.run;
   bool get _isRun => _mode == WorkoutType.run;
@@ -89,41 +54,36 @@ class _AppMapState extends State<AppMap> {
   bool _isPaused = false;
   bool _autoFollow = true;
 
-  // Timer / duration
   Timer? _timer;
   int _elapsedSec = 0;
   DateTime? _startTime;
 
-  // Tracking
   StreamSubscription<Position>? _posSub;
   final List<LatLng> _track = [];
   DateTime? _lastFixAt;
   double _totalMeters = 0.0;
   double _maxSpeedMs = 0.0;
 
-  // Current speed (window)
+  // ความเร็วช่วงสั้น ๆ
   final int _windowSec = 8;
   final List<_Sample> _samples = [];
   double _currentSpeedMs = 0.0;
+
   double get _currentSpeedKmh => _currentSpeedMs * 3.6;
   String get _currentPaceStr => _formatPaceFromSpeedMs(_currentSpeedMs);
 
-  // Splits + TTS
+  // split + เสียง
   double _nextSplitKm = 1.0;
   int _elapsedAtLastSplit = 0;
   final FlutterTts _tts = FlutterTts();
 
-  // History
+  // ประวัติ
   List<RunRecord> _history = [];
-
-  // Kalman
-  final _Kalman2D _kalman = _Kalman2D(q: 0.00001);
 
   @override
   void initState() {
     super.initState();
     _initTts();
-    // โหลดตำแหน่งเริ่มต้นของกล้องเป็น "ตำแหน่งเรา"
     _initialCameraFuture = _getInitialTarget();
   }
 
@@ -142,9 +102,8 @@ class _AppMapState extends State<AppMap> {
     } catch (_) {}
   }
 
-  // ---------------- Initial target (ตำแหน่งเรา) ----------------
   Future<LatLng> _getInitialTarget() async {
-    final ok = await _ensureLocationReady(); // จะ setState(_gpsReady=true) ให้ด้วย
+    final ok = await _ensureLocationReady();
     if (ok) {
       try {
         final p = await Geolocator.getCurrentPosition(
@@ -153,10 +112,9 @@ class _AppMapState extends State<AppMap> {
         return LatLng(p.latitude, p.longitude);
       } catch (_) {}
     }
-    return _fallbackCenter; // ถ้าไม่ได้สิทธิ์/เออเรอร์ ใช้ fallback
+    return _fallbackCenter;
   }
 
-  // ---------------- Map lifecycle ----------------
   void _onMapCreated(GoogleMapController controller) {
     mapController = controller;
     _loadHistory();
@@ -166,22 +124,21 @@ class _AppMapState extends State<AppMap> {
     final serviceOn = await Geolocator.isLocationServiceEnabled();
     if (!serviceOn) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('กรุณาเปิด Location Service')),
-        );
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('กรุณาเปิด Location Service')));
       }
       return false;
     }
     LocationPermission perm = await Geolocator.checkPermission();
-    if (perm == LocationPermission.denied) {
+    if (perm == LocationPermission.denied ||
+        perm == LocationPermission.deniedForever) {
       perm = await Geolocator.requestPermission();
     }
     if (perm == LocationPermission.denied ||
         perm == LocationPermission.deniedForever) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('แอปต้องการสิทธิ์เข้าถึงตำแหน่ง')),
-        );
+            const SnackBar(content: Text('แอปต้องการสิทธิ์เข้าถึงตำแหน่ง')));
       }
       return false;
     }
@@ -197,7 +154,6 @@ class _AppMapState extends State<AppMap> {
     _isPaused = false;
     _autoFollow = true;
 
-    // reset metrics
     _elapsedSec = 0;
     _startTime = DateTime.now();
     _totalMeters = 0.0;
@@ -208,50 +164,54 @@ class _AppMapState extends State<AppMap> {
     _nextSplitKm = 1.0;
     _elapsedAtLastSplit = 0;
     _lastFixAt = null;
-    _kalman.reset();
 
     _markers.clear();
-    _polylines = {}; // ★ ล้างชุดเส้น (ใช้ชุดใหม่ทุกครั้ง)
+    _polylines = {};
 
-    // timer
     _timer?.cancel();
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (_isRunning && !_isPaused) setState(() => _elapsedSec++);
     });
 
-    // ===== Subscribe ตำแหน่งแบบ Cross-platform =====
     LocationSettings locSettings;
     if (defaultTargetPlatform == TargetPlatform.android) {
       locSettings = AndroidSettings(
         accuracy: LocationAccuracy.bestForNavigation,
-        distanceFilter: 1,                               // อัปเดตถี่ขึ้น
-        intervalDuration: const Duration(seconds: 1),
-        forceLocationManager: true,                      // แม่น/ถี่ขึ้นบนบางรุ่น
+        distanceFilter: 0,
+        intervalDuration: const Duration(milliseconds: 500),
+        forceLocationManager: false,
+        foregroundNotificationConfig: _backgroundEnabled
+            ? const ForegroundNotificationConfig(
+                notificationTitle: 'กำลังติดตามการออกกำลังกาย',
+                notificationText: 'กำลังติดตามตำแหน่งในพื้นหลัง',
+                enableWakeLock: true,
+                setOngoing: true,
+              )
+            : null,
       );
     } else if (defaultTargetPlatform == TargetPlatform.iOS) {
       locSettings = AppleSettings(
         accuracy: LocationAccuracy.bestForNavigation,
-        distanceFilter: 1,
-        activityType: ActivityType.fitness,              // บอกระบบว่าเป็นกิจกรรมเคลื่อนไหว
+        distanceFilter: 0,
+        activityType: ActivityType.fitness,
         pauseLocationUpdatesAutomatically: false,
-        allowBackgroundLocationUpdates: false,           // ต้องการพื้นหลังให้เปิด true + เปิด capability
+        allowBackgroundLocationUpdates: _backgroundEnabled,
+        showBackgroundLocationIndicator: _backgroundEnabled,
       );
     } else {
       locSettings = const LocationSettings(
         accuracy: LocationAccuracy.bestForNavigation,
-        distanceFilter: 1,
+        distanceFilter: 0,
       );
     }
 
     _posSub?.cancel();
-    _posSub = Geolocator.getPositionStream(
-      locationSettings: locSettings,
-    ).listen(_onPosition);
+    _posSub =
+        Geolocator.getPositionStream(locationSettings: locSettings).listen(_onPosition);
 
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(_isRun ? 'เริ่มติดตามการวิ่ง' : 'เริ่มติดตามการปั่นจักรยาน')),
-      );
+          SnackBar(content: Text(_isRun ? 'เริ่มติดตามการวิ่ง' : 'เริ่มติดตามการปั่นจักรยาน')));
     }
   }
 
@@ -277,7 +237,6 @@ class _AppMapState extends State<AppMap> {
     _timer?.cancel();
     await _posSub?.cancel();
 
-    // บีบพาธก่อนเก็บ (ประหยัดขนาด)
     final savedPath = _buildSavedPath(_track, minGapMeters: 8, maxPoints: 2000);
 
     final rec = RunRecord(
@@ -290,22 +249,11 @@ class _AppMapState extends State<AppMap> {
     );
     await _saveRecord(rec);
 
-    // ★ วาดเส้นสุดท้ายจากพาธที่บันทึกไว้บนแผนที่ (แม้หยุดแล้วก็ยังเห็นเส้น)
-    if (savedPath.length >= 2) {
-      _polylines = {
-        Polyline(
-          polylineId: const PolylineId('track_final'),
-          points: savedPath,
-          color: Colors.redAccent,
-          width: 6,
-          geodesic: true,
-        )
-      };
-    } else {
-      _polylines = {};
-    }
-
+    // ล้างหน้าหลัก ไม่ให้ค้างเส้น/หมุด
     setState(() {
+      _polylines = {};
+      _markers.removeWhere(
+          (m) => m.markerId == _runnerId || m.markerId == _startId);
       _elapsedSec = 0;
       _totalMeters = 0.0;
       _maxSpeedMs = 0.0;
@@ -314,10 +262,10 @@ class _AppMapState extends State<AppMap> {
       _nextSplitKm = 1.0;
       _elapsedAtLastSplit = 0;
       _autoFollow = false;
-      // ลบหมุดเริ่มและปัจจุบัน
-      _markers.removeWhere(
-          (m) => m.markerId == _runnerId || m.markerId == _startId);
     });
+
+    // เปิดรายละเอียดรายการล่าสุดทันที
+    if (mounted) _openRecordDetail(rec);
 
     if (mounted) {
       ScaffoldMessenger.of(context)
@@ -348,74 +296,69 @@ class _AppMapState extends State<AppMap> {
     return out;
   }
 
-  // ★ ฟังก์ชัน “สร้างชุด Polyline ใหม่” ทุกครั้ง เพื่อให้แผนที่อัปเดตแน่ ๆ
-  void _refreshTrackPolyline() {
-    if (_track.length < 2) {
-      _polylines = {}; // ยังไม่วาดถ้ายังมีจุดเดียว
-      return;
+  Future<void> _fitRouteBounds(List<LatLng> path) async {
+    if (path.length < 2) return;
+    double minLat = path.first.latitude,
+        maxLat = path.first.latitude,
+        minLng = path.first.longitude,
+        maxLng = path.first.longitude;
+    for (final p in path) {
+      if (p.latitude < minLat) minLat = p.latitude;
+      if (p.latitude > maxLat) maxLat = p.latitude;
+      if (p.longitude < minLng) minLng = p.longitude;
+      if (p.longitude > maxLng) maxLng = p.longitude;
     }
-    _polylines = {
-      Polyline(
-        polylineId: const PolylineId('track'),
-        points: List<LatLng>.from(_track),
-        color: Colors.redAccent, // สีตัดพื้นหลังชัด ๆ
-        width: 6,
-        geodesic: true,
-      ),
-    };
+    final bounds = LatLngBounds(
+      southwest: LatLng(minLat, minLng),
+      northeast: LatLng(maxLat, maxLng),
+    );
+    try {
+      await mapController.animateCamera(
+        CameraUpdate.newLatLngBounds(bounds, 36),
+      );
+    } catch (_) {}
   }
 
   void _onPosition(Position p) async {
     if (!_isRunning || _isPaused) return;
 
-    // -------- กรองแบบผ่อนเพื่อให้ระยะไม่หาย --------
-    if (p.accuracy.isFinite && p.accuracy > 50) return;
-
     final nowFix = p.timestamp ?? DateTime.now();
     final rawPt = LatLng(p.latitude, p.longitude);
 
     if (_track.isNotEmpty && _lastFixAt != null) {
-      final lastSmoothed = _track.last;
+      final lastPt = _track.last;
       final gapRaw = Geolocator.distanceBetween(
-        lastSmoothed.latitude,
-        lastSmoothed.longitude,
+        lastPt.latitude,
+        lastPt.longitude,
         rawPt.latitude,
         rawPt.longitude,
       );
-
-      if (gapRaw < 0.5) return;
-
       final dt = nowFix.difference(_lastFixAt!).inMilliseconds / 1000.0;
       if (dt > 0) {
-        final v = gapRaw / dt; // m/s
-        final vmax = _isRun ? 7.0 : 22.0; // ~25/80 km/h
+        final v = gapRaw / dt;
+        final vmax = _isRun ? 7.0 : 22.0;
         if (v > vmax) return;
       }
     }
     _lastFixAt = nowFix;
 
-    // Smooth ด้วย Kalman
-    final pt = _kalman.filter(rawPt, (p.accuracy.isFinite ? p.accuracy : 5.0));
+    final pt = rawPt;
 
-    // จุดแรก: วางหมุดเริ่ม + หมุดปัจจุบัน
     if (_track.isEmpty) {
       _track.add(pt);
-
       _markers.add(Marker(
         markerId: _startId,
         position: pt,
         infoWindow: const InfoWindow(title: 'เริ่มต้น'),
         icon: BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueGreen),
       ));
-
       _markers.add(Marker(
         markerId: _runnerId,
         position: pt,
-        infoWindow: const InfoWindow(title: 'ตำแหน่งปัจจุบัน'),
+        infoWindow: const InfoWindow(title: 'ตำแหนงปัจจุบัน'),
         icon: BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueAzure),
       ));
-
-      mapController.animateCamera(
+      mapController.moveCamera(
         CameraUpdate.newCameraPosition(CameraPosition(target: pt, zoom: 16)),
       );
     } else {
@@ -425,20 +368,28 @@ class _AppMapState extends State<AppMap> {
       _totalMeters += d;
       _track.add(pt);
 
-      // อัปเดตเฉพาะหมุดปัจจุบัน
       _markers.removeWhere((m) => m.markerId == _runnerId);
       _markers.add(Marker(
         markerId: _runnerId,
         position: pt,
-        infoWindow: const InfoWindow(title: 'ตำแหน่งปัจจุบัน'),
+        infoWindow: const InfoWindow(title: 'ตำแหนงปัจจุบัน'),
         icon: BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueAzure),
       ));
     }
 
-    // ★ สร้าง “ชุด polyline ใหม่” จาก _track แล้วค่อย setState
-    _refreshTrackPolyline();
+    if (_drawRealtime) {
+      _polylines = {
+        Polyline(
+          polylineId: const PolylineId('track'),
+          points: List<LatLng>.from(_track),
+          color: Colors.redAccent,
+          width: 6,
+          geodesic: true,
+        ),
+      };
+    }
 
-    // ค่าปัจจุบัน (window 8s)
+    // window speed
     final now = DateTime.now();
     _samples.add(_Sample(pt, now));
     final cutoff = now.subtract(Duration(seconds: _windowSec));
@@ -465,12 +416,13 @@ class _AppMapState extends State<AppMap> {
       _currentSpeedMs = 0.0;
     }
 
-    // Auto-follow
     if (_autoFollow) {
-      mapController.animateCamera(CameraUpdate.newLatLng(pt));
+      if (DateTime.now().difference(_lastCameraMoveAt).inMilliseconds > 250) {
+        mapController.moveCamera(CameraUpdate.newLatLng(pt));
+        _lastCameraMoveAt = DateTime.now();
+      }
     }
 
-    // Split 1 กม. (+ TTS)
     while (_distanceKm >= _nextSplitKm) {
       final lapSec = _elapsedSec - _elapsedAtLastSplit;
       if (_isRun) {
@@ -486,7 +438,7 @@ class _AppMapState extends State<AppMap> {
       _nextSplitKm += 1.0;
     }
 
-    if (mounted) setState(() {}); // rebuild map ด้วยชุด polyline ใหม่
+    if (mounted) setState(() {});
   }
 
   double get _distanceKm => _totalMeters / 1000.0;
@@ -531,7 +483,6 @@ class _AppMapState extends State<AppMap> {
   String _kmStr(double km) => km.toStringAsFixed(km < 10 ? 2 : 1);
   String _spdStr(double kmh) => kmh.toStringAsFixed(1);
 
-  // --------- History ----------
   Future<void> _loadHistory() async {
     final prefs = await SharedPreferences.getInstance();
     final list = prefs.getStringList('runs') ?? [];
@@ -570,12 +521,8 @@ class _AppMapState extends State<AppMap> {
         title: const Text('ลบประวัติทั้งหมด?'),
         content: const Text('คุณต้องการลบประวัติการออกกำลังกายทั้งหมดหรือไม่'),
         actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('ยกเลิก')),
-          TextButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('ลบทั้งหมด')),
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('ยกเลิก')),
+          TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('ลบทั้งหมด')),
         ],
       ),
     );
@@ -585,47 +532,9 @@ class _AppMapState extends State<AppMap> {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setStringList('runs', []);
     if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('ลบประวัติทั้งหมดแล้ว')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('ลบประวัติทั้งหมดแล้ว')));
     }
-  }
-
-  void _openRecordDetail(RunRecord r) {
-    showModalBottomSheet(
-      context: context,
-      showDragHandle: true,
-      isScrollControlled: true,
-      builder: (ctx) {
-        return Padding(
-          padding: const EdgeInsets.fromLTRB(12, 8, 12, 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ListTile(
-                leading: Icon(
-                    r.isRun ? Icons.directions_run : Icons.directions_bike),
-                title: Text(
-                    '${r.isRun ? 'Run' : 'Ride'} · ${_kmStr(r.distanceMeters / 1000)} km · ${_formatHMS(r.durationSec)}'),
-                subtitle: Text(
-                  r.isRun
-                      ? 'Pace ${r.paceString} · Max ${_spdStr(r.maxSpeedKmh)} km/h'
-                      : 'Avg ${_spdStr(r.avgSpeedKmh)} km/h · Max ${_spdStr(r.maxSpeedKmh)} km/h',
-                ),
-              ),
-              const SizedBox(height: 8),
-              SizedBox(
-                height: 240,
-                child: r.path.isEmpty
-                    ? const Center(child: Text('ไม่มีเส้นทางสำหรับรายการนี้'))
-                    : _HistoryMiniMap(path: r.path),
-              ),
-              const SizedBox(height: 12),
-            ],
-          ),
-        );
-      },
-    );
   }
 
   // ---------------- UI ----------------
@@ -659,16 +568,15 @@ class _AppMapState extends State<AppMap> {
             return const Center(child: CircularProgressIndicator());
           }
           final target = snap.data!;
-          final zoom = 16.0; // เปิดแอปแล้วซูมไปที่ตำแหน่งเราเลย
+          const zoom = 16.0;
 
           return Stack(
             children: [
               GoogleMap(
                 onMapCreated: _onMapCreated,
-                initialCameraPosition:
-                    CameraPosition(target: target, zoom: zoom),
+                initialCameraPosition: CameraPosition(target: target, zoom: zoom),
                 markers: _markers,
-                polylines: Set<Polyline>.from(_polylines), // ★ ส่งเป็นชุดใหม่ทุกครั้ง
+                polylines: Set<Polyline>.from(_polylines),
                 myLocationButtonEnabled: _gpsReady,
                 myLocationEnabled: _gpsReady,
                 zoomControlsEnabled: false,
@@ -677,7 +585,6 @@ class _AppMapState extends State<AppMap> {
                 },
               ),
 
-              // Stats card (แสดงเฉพาะตอนเริ่มแล้ว)
               if (_isRunning)
                 Positioned(
                   left: 12,
@@ -686,7 +593,6 @@ class _AppMapState extends State<AppMap> {
                   child: _buildStatsCard(),
                 ),
 
-              // Controls
               Positioned(
                 left: 12,
                 right: 12,
@@ -694,7 +600,6 @@ class _AppMapState extends State<AppMap> {
                 child: _buildControls(),
               ),
 
-              // Recenter when user moved camera
               if (_isRunning && !_autoFollow)
                 Positioned(
                   right: 16,
@@ -713,7 +618,6 @@ class _AppMapState extends State<AppMap> {
                   ),
                 ),
 
-              // Mode chooser (เฉพาะยังไม่เริ่ม)
               if (!_isRunning)
                 Positioned(
                   left: 12,
@@ -724,8 +628,7 @@ class _AppMapState extends State<AppMap> {
                     shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(14)),
                     child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 12, vertical: 10),
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                       child: Row(
                         children: [
                           const Text('โหมด:  '),
@@ -766,8 +669,7 @@ class _AppMapState extends State<AppMap> {
           mainAxisSize: MainAxisSize.min,
           children: [
             Text(_formatHMS(_elapsedSec),
-                style:
-                    const TextStyle(fontSize: 28, fontWeight: FontWeight.bold)),
+                style: const TextStyle(fontSize: 28, fontWeight: FontWeight.bold)),
             const SizedBox(height: 8),
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -878,8 +780,7 @@ class _AppMapState extends State<AppMap> {
                           setModalState(() {});
                           Navigator.pop(ctx);
                         },
-                        icon: const Icon(Icons.delete_forever,
-                            color: Colors.redAccent),
+                        icon: const Icon(Icons.delete_forever, color: Colors.redAccent),
                         label: const Text('ลบทั้งหมด',
                             style: TextStyle(color: Colors.redAccent)),
                       ),
@@ -914,17 +815,10 @@ class _AppMapState extends State<AppMap> {
                             context: context,
                             builder: (_) => AlertDialog(
                               title: const Text('ลบรายการนี้?'),
-                              content:
-                                  const Text('คุณต้องการลบประวัติรายการนี้หรือไม่'),
+                              content: const Text('คุณต้องการลบประวัติรายการนี้หรือไม่'),
                               actions: [
-                                TextButton(
-                                    onPressed: () =>
-                                        Navigator.pop(context, false),
-                                    child: const Text('ยกเลิก')),
-                                TextButton(
-                                    onPressed: () =>
-                                        Navigator.pop(context, true),
-                                    child: const Text('ลบ')),
+                                TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('ยกเลิก')),
+                                TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('ลบ')),
                               ],
                             ),
                           );
@@ -955,15 +849,52 @@ class _AppMapState extends State<AppMap> {
       },
     );
   }
+
+  void _openRecordDetail(RunRecord r) {
+    showModalBottomSheet(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (ctx) {
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                leading:
+                    Icon(r.isRun ? Icons.directions_run : Icons.directions_bike),
+                title: Text(
+                    '${r.isRun ? "Run" : "Ride"} · ${_kmStr(r.distanceMeters / 1000)} km · ${_formatHMS(r.durationSec)}'),
+                subtitle: Text(
+                  r.isRun
+                      ? 'Pace ${r.paceString} · Max ${_spdStr(r.maxSpeedKmh)} km/h'
+                      : 'Avg ${_spdStr(r.avgSpeedKmh)} km/h · Max ${_spdStr(r.maxSpeedKmh)} km/h',
+                ),
+              ),
+              const SizedBox(height: 8),
+              SizedBox(
+                height: 240,
+                child: r.path.isEmpty
+                    ? const Center(child: Text('ไม่มีเส้นทางสำหรับรายการนี้'))
+                    : _HistoryMiniMap(path: r.path),
+              ),
+              const SizedBox(height: 12),
+            ],
+          ),
+        );
+      },
+    );
+  }
 }
 
-// ---------- โมเดล RunRecord (เก็บ path สำหรับ mini map) ----------
+// ---------- Model ----------
 class RunRecord {
-  final String type; // 'run' หรือ 'ride'
+  final String type;
   final DateTime start;
   final int durationSec;
-  final double distanceMeters; // m
-  final double maxSpeedMs; // m/s
+  final double distanceMeters;
+  final double maxSpeedMs;
   final List<LatLng> path;
 
   bool get isRun => type == 'run';
@@ -1011,7 +942,7 @@ class RunRecord {
       );
 }
 
-/// ---------- Mini map สำหรับหน้า History Detail ----------
+/// ---------- Mini map ----------
 class _HistoryMiniMap extends StatefulWidget {
   final List<LatLng> path;
   const _HistoryMiniMap({required this.path});
@@ -1052,8 +983,9 @@ class _HistoryMiniMapState extends State<_HistoryMiniMap> {
 
   @override
   Widget build(BuildContext context) {
-    final initial =
-        widget.path.isNotEmpty ? widget.path.first : const LatLng(13.7563, 100.5018);
+    final initial = widget.path.isNotEmpty
+        ? widget.path.first
+        : const LatLng(13.7563, 100.5018);
     return ClipRRect(
       borderRadius: BorderRadius.circular(12),
       child: Stack(
@@ -1115,3 +1047,4 @@ class _HistoryMiniMapState extends State<_HistoryMiniMap> {
     } catch (_) {}
   }
 }
+  
