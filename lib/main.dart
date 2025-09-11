@@ -77,7 +77,7 @@ class _AppMapState extends State<AppMap> {
 
   // Map state
   final Set<Marker> _markers = {};
-  final Set<Polyline> _polylines = {};
+  Set<Polyline> _polylines = {}; // <— เปลี่ยนเป็นตัวแปร (ไม่ final) จะได้ใส่ชุดใหม่ได้
   final MarkerId _runnerId = const MarkerId('runner'); // หมุดปัจจุบัน
   final MarkerId _startId = const MarkerId('start');   // หมุดเริ่มต้น
 
@@ -160,29 +160,6 @@ class _AppMapState extends State<AppMap> {
   void _onMapCreated(GoogleMapController controller) {
     mapController = controller;
     _loadHistory();
-    // ไม่ต้องเรียก _centerToUserOnce(); เพราะเราเริ่มที่ตำแหน่งเราแล้ว
-  }
-
-  // (ยังเก็บไว้เผื่อเรียกใช้ที่อื่น)
-  Future<void> _centerToUserOnce() async {
-    final ok = await _ensureLocationReady();
-    if (!ok) return;
-    try {
-      final pos = await Geolocator.getCurrentPosition(
-        desiredAccuracy: LocationAccuracy.best,
-      );
-      final ll = LatLng(pos.latitude, pos.longitude);
-      if (!mounted) return;
-      await mapController.animateCamera(
-        CameraUpdate.newCameraPosition(CameraPosition(target: ll, zoom: 16)),
-      );
-    } catch (_) {
-      await mapController.animateCamera(
-        CameraUpdate.newCameraPosition(
-          CameraPosition(target: _fallbackCenter, zoom: 12),
-        ),
-      );
-    }
   }
 
   Future<bool> _ensureLocationReady() async {
@@ -226,7 +203,6 @@ class _AppMapState extends State<AppMap> {
     _totalMeters = 0.0;
     _maxSpeedMs = 0.0;
     _track.clear();
-    _polylines.clear();
     _samples.clear();
     _currentSpeedMs = 0.0;
     _nextSplitKm = 1.0;
@@ -235,6 +211,7 @@ class _AppMapState extends State<AppMap> {
     _kalman.reset();
 
     _markers.clear();
+    _polylines = {}; // ★ ล้างชุดเส้น (ใช้ชุดใหม่ทุกครั้ง)
 
     // timer
     _timer?.cancel();
@@ -286,7 +263,7 @@ class _AppMapState extends State<AppMap> {
   }
 
   void _resumeRun() {
-    if (!_isRunning || _isPaused == false) return;
+    if (!_isRunning || !_isPaused) return;
     _isPaused = false;
     _posSub?.resume();
     setState(() {});
@@ -301,7 +278,7 @@ class _AppMapState extends State<AppMap> {
     await _posSub?.cancel();
 
     // บีบพาธก่อนเก็บ (ประหยัดขนาด)
-    final savedPath = _buildSavedPath(_track, minGapMeters: 8, maxPoints: 1200);
+    final savedPath = _buildSavedPath(_track, minGapMeters: 8, maxPoints: 2000);
 
     final rec = RunRecord(
       type: _isRun ? 'run' : 'ride',
@@ -312,6 +289,21 @@ class _AppMapState extends State<AppMap> {
       path: savedPath,
     );
     await _saveRecord(rec);
+
+    // ★ วาดเส้นสุดท้ายจากพาธที่บันทึกไว้บนแผนที่ (แม้หยุดแล้วก็ยังเห็นเส้น)
+    if (savedPath.length >= 2) {
+      _polylines = {
+        Polyline(
+          polylineId: const PolylineId('track_final'),
+          points: savedPath,
+          color: Colors.redAccent,
+          width: 6,
+          geodesic: true,
+        )
+      };
+    } else {
+      _polylines = {};
+    }
 
     setState(() {
       _elapsedSec = 0;
@@ -334,7 +326,7 @@ class _AppMapState extends State<AppMap> {
   }
 
   List<LatLng> _buildSavedPath(List<LatLng> src,
-      {double minGapMeters = 8, int maxPoints = 1200}) {
+      {double minGapMeters = 8, int maxPoints = 2000}) {
     if (src.isEmpty) return [];
     final out = <LatLng>[];
     LatLng? last;
@@ -356,11 +348,27 @@ class _AppMapState extends State<AppMap> {
     return out;
   }
 
+  // ★ ฟังก์ชัน “สร้างชุด Polyline ใหม่” ทุกครั้ง เพื่อให้แผนที่อัปเดตแน่ ๆ
+  void _refreshTrackPolyline() {
+    if (_track.length < 2) {
+      _polylines = {}; // ยังไม่วาดถ้ายังมีจุดเดียว
+      return;
+    }
+    _polylines = {
+      Polyline(
+        polylineId: const PolylineId('track'),
+        points: List<LatLng>.from(_track),
+        color: Colors.redAccent, // สีตัดพื้นหลังชัด ๆ
+        width: 6,
+        geodesic: true,
+      ),
+    };
+  }
+
   void _onPosition(Position p) async {
     if (!_isRunning || _isPaused) return;
 
     // -------- กรองแบบผ่อนเพื่อให้ระยะไม่หาย --------
-    // 1) ยอมรับความแม่นยำถึง 50m (จากเดิม 25m)
     if (p.accuracy.isFinite && p.accuracy > 50) return;
 
     final nowFix = p.timestamp ?? DateTime.now();
@@ -375,14 +383,12 @@ class _AppMapState extends State<AppMap> {
         rawPt.longitude,
       );
 
-      // 2) ตัด jitter < 0.5 m (จากเดิม 1 m)
       if (gapRaw < 0.5) return;
 
-      // 3) ตัดความเร็วหลุดโลก (Run ~25 km/h, Ride ~80 km/h)
       final dt = nowFix.difference(_lastFixAt!).inMilliseconds / 1000.0;
       if (dt > 0) {
         final v = gapRaw / dt; // m/s
-        final vmax = _isRun ? 7.0 : 22.0;
+        final vmax = _isRun ? 7.0 : 22.0; // ~25/80 km/h
         if (v > vmax) return;
       }
     }
@@ -429,15 +435,8 @@ class _AppMapState extends State<AppMap> {
       ));
     }
 
-    // วาดเส้น realtime ต่อเนื่องจากเริ่ม → ปัจจุบัน
-    _polylines
-      ..removeWhere((pl) => pl.polylineId.value == 'track')
-      ..add(Polyline(
-        polylineId: const PolylineId('track'),
-        points: List<LatLng>.from(_track),
-        color: Colors.blue,
-        width: 5,
-      ));
+    // ★ สร้าง “ชุด polyline ใหม่” จาก _track แล้วค่อย setState
+    _refreshTrackPolyline();
 
     // ค่าปัจจุบัน (window 8s)
     final now = DateTime.now();
@@ -487,7 +486,7 @@ class _AppMapState extends State<AppMap> {
       _nextSplitKm += 1.0;
     }
 
-    if (mounted) setState(() {});
+    if (mounted) setState(() {}); // rebuild map ด้วยชุด polyline ใหม่
   }
 
   double get _distanceKm => _totalMeters / 1000.0;
@@ -669,7 +668,7 @@ class _AppMapState extends State<AppMap> {
                 initialCameraPosition:
                     CameraPosition(target: target, zoom: zoom),
                 markers: _markers,
-                polylines: _polylines,
+                polylines: Set<Polyline>.from(_polylines), // ★ ส่งเป็นชุดใหม่ทุกครั้ง
                 myLocationButtonEnabled: _gpsReady,
                 myLocationEnabled: _gpsReady,
                 zoomControlsEnabled: false,
