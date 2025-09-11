@@ -37,34 +37,39 @@ class _AppMapState extends State<AppMap> {
 
   Future<LatLng>? _initialCameraFuture;
 
+  // Map state
   final Set<Marker> _markers = {};
   Set<Polyline> _polylines = {};
   final MarkerId _runnerId = const MarkerId('runner');
   final MarkerId _startId = const MarkerId('start');
   DateTime _lastCameraMoveAt = DateTime.fromMillisecondsSinceEpoch(0);
 
-  final bool _drawRealtime = false;        // ไม่วาดเส้นระหว่างวิ่ง
-  final bool _backgroundEnabled = true;    // ติดตามพื้นหลัง
+  // Config
+  final bool _drawRealtime = false;      // ไม่วาดเส้นขณะวิ่ง (เก็บจุดไว้)
+  final bool _backgroundEnabled = true;  // ติดตามต่อเมื่อปิดจอ
 
+  // Mode
   WorkoutType _mode = WorkoutType.run;
   bool get _isRun => _mode == WorkoutType.run;
 
+  // States
   bool _gpsReady = false;
   bool _isRunning = false;
   bool _isPaused = false;
   bool _autoFollow = true;
 
+  // Timer
   Timer? _timer;
   int _elapsedSec = 0;
   DateTime? _startTime;
 
+  // Tracking data
   StreamSubscription<Position>? _posSub;
   final List<LatLng> _track = [];
-  DateTime? _lastFixAt;
   double _totalMeters = 0.0;
   double _maxSpeedMs = 0.0;
 
-  // ความเร็วช่วงสั้น ๆ
+  // Current speed (window)
   final int _windowSec = 8;
   final List<_Sample> _samples = [];
   double _currentSpeedMs = 0.0;
@@ -72,12 +77,22 @@ class _AppMapState extends State<AppMap> {
   double get _currentSpeedKmh => _currentSpeedMs * 3.6;
   String get _currentPaceStr => _formatPaceFromSpeedMs(_currentSpeedMs);
 
-  // split + เสียง
+  // Splits + voice
   double _nextSplitKm = 1.0;
   int _elapsedAtLastSplit = 0;
   final FlutterTts _tts = FlutterTts();
 
-  // ประวัติ
+  // Split banner
+  bool _splitVisible = false;
+  String _splitTitle = '';
+  String _splitSubtitle = '';
+  Timer? _splitHideTimer;
+
+  // Watchdog (แก้สตรีมเงียบ)
+  Timer? _gpsWatch;
+  DateTime _lastFixAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  // History
   List<RunRecord> _history = [];
 
   @override
@@ -100,6 +115,18 @@ class _AppMapState extends State<AppMap> {
       await _tts.stop();
       await _tts.speak(text);
     } catch (_) {}
+  }
+
+  void _showSplitToast(String title, String detail) {
+    _splitHideTimer?.cancel();
+    setState(() {
+      _splitTitle = title;
+      _splitSubtitle = detail;
+      _splitVisible = true;
+    });
+    _splitHideTimer = Timer(const Duration(seconds: 6), () {
+      if (mounted) setState(() => _splitVisible = false);
+    });
   }
 
   Future<LatLng> _getInitialTarget() async {
@@ -146,6 +173,31 @@ class _AppMapState extends State<AppMap> {
     return true;
   }
 
+  Future<void> _primeFirstFix() async {
+    try {
+      final p = await Geolocator.getCurrentPosition(
+        desiredAccuracy: LocationAccuracy.best,
+      );
+      if (_isRunning && !_isPaused) _onPosition(p);
+    } catch (_) {}
+  }
+
+  void _startGpsWatchdog() {
+    _gpsWatch?.cancel();
+    _gpsWatch = Timer.periodic(const Duration(seconds: 2), (_) async {
+      if (!_isRunning || _isPaused) return;
+      // ถ้า 3 วินาทีไม่มีตำแหน่งใหม่ ให้ดึงมาเอง
+      if (DateTime.now().difference(_lastFixAt).inSeconds >= 3) {
+        try {
+          final p = await Geolocator.getCurrentPosition(
+            desiredAccuracy: LocationAccuracy.best,
+          );
+          if (_isRunning && !_isPaused) _onPosition(p);
+        } catch (_) {}
+      }
+    });
+  }
+
   void _startRun() async {
     final ok = await _ensureLocationReady();
     if (!ok) return;
@@ -154,6 +206,7 @@ class _AppMapState extends State<AppMap> {
     _isPaused = false;
     _autoFollow = true;
 
+    // reset stats
     _elapsedSec = 0;
     _startTime = DateTime.now();
     _totalMeters = 0.0;
@@ -163,16 +216,18 @@ class _AppMapState extends State<AppMap> {
     _currentSpeedMs = 0.0;
     _nextSplitKm = 1.0;
     _elapsedAtLastSplit = 0;
-    _lastFixAt = null;
+    _lastFixAt = DateTime.fromMillisecondsSinceEpoch(0);
 
     _markers.clear();
     _polylines = {};
 
+    // timer
     _timer?.cancel();
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (_isRunning && !_isPaused) setState(() => _elapsedSec++);
     });
 
+    // subscribe location
     LocationSettings locSettings;
     if (defaultTargetPlatform == TargetPlatform.android) {
       locSettings = AndroidSettings(
@@ -209,6 +264,10 @@ class _AppMapState extends State<AppMap> {
     _posSub =
         Geolocator.getPositionStream(locationSettings: locSettings).listen(_onPosition);
 
+    // Fallback: ปักหมุดจุดแรกทันที + watchdog กันสตรีมเงียบ
+    await _primeFirstFix();
+    _startGpsWatchdog();
+
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(_isRun ? 'เริ่มติดตามการวิ่ง' : 'เริ่มติดตามการปั่นจักรยาน')));
@@ -235,6 +294,7 @@ class _AppMapState extends State<AppMap> {
     _isPaused = false;
 
     _timer?.cancel();
+    _gpsWatch?.cancel();
     await _posSub?.cancel();
 
     final savedPath = _buildSavedPath(_track, minGapMeters: 8, maxPoints: 2000);
@@ -249,7 +309,7 @@ class _AppMapState extends State<AppMap> {
     );
     await _saveRecord(rec);
 
-    // ล้างหน้าหลัก ไม่ให้ค้างเส้น/หมุด
+    // clear map
     setState(() {
       _polylines = {};
       _markers.removeWhere(
@@ -262,9 +322,9 @@ class _AppMapState extends State<AppMap> {
       _nextSplitKm = 1.0;
       _elapsedAtLastSplit = 0;
       _autoFollow = false;
+      _splitVisible = false;
     });
 
-    // เปิดรายละเอียดรายการล่าสุดทันที
     if (mounted) _openRecordDetail(rec);
 
     if (mounted) {
@@ -273,77 +333,14 @@ class _AppMapState extends State<AppMap> {
     }
   }
 
-  List<LatLng> _buildSavedPath(List<LatLng> src,
-      {double minGapMeters = 8, int maxPoints = 2000}) {
-    if (src.isEmpty) return [];
-    final out = <LatLng>[];
-    LatLng? last;
-    for (final p in src) {
-      if (last == null) {
-        out.add(p);
-        last = p;
-        continue;
-      }
-      final d = Geolocator.distanceBetween(
-          last.latitude, last.longitude, p.latitude, p.longitude);
-      if (d >= minGapMeters) {
-        out.add(p);
-        last = p;
-      }
-      if (out.length >= maxPoints) break;
-    }
-    if (out.isEmpty || out.last != src.last) out.add(src.last);
-    return out;
-  }
-
-  Future<void> _fitRouteBounds(List<LatLng> path) async {
-    if (path.length < 2) return;
-    double minLat = path.first.latitude,
-        maxLat = path.first.latitude,
-        minLng = path.first.longitude,
-        maxLng = path.first.longitude;
-    for (final p in path) {
-      if (p.latitude < minLat) minLat = p.latitude;
-      if (p.latitude > maxLat) maxLat = p.latitude;
-      if (p.longitude < minLng) minLng = p.longitude;
-      if (p.longitude > maxLng) maxLng = p.longitude;
-    }
-    final bounds = LatLngBounds(
-      southwest: LatLng(minLat, minLng),
-      northeast: LatLng(maxLat, maxLng),
-    );
-    try {
-      await mapController.animateCamera(
-        CameraUpdate.newLatLngBounds(bounds, 36),
-      );
-    } catch (_) {}
-  }
-
-  void _onPosition(Position p) async {
+  // ===== onPosition แบบบวกระยะแน่ ๆ =====
+  void _onPosition(Position p) {
     if (!_isRunning || _isPaused) return;
 
-    final nowFix = p.timestamp ?? DateTime.now();
-    final rawPt = LatLng(p.latitude, p.longitude);
+    _lastFixAt = DateTime.now();
+    final pt = LatLng(p.latitude, p.longitude);
 
-    if (_track.isNotEmpty && _lastFixAt != null) {
-      final lastPt = _track.last;
-      final gapRaw = Geolocator.distanceBetween(
-        lastPt.latitude,
-        lastPt.longitude,
-        rawPt.latitude,
-        rawPt.longitude,
-      );
-      final dt = nowFix.difference(_lastFixAt!).inMilliseconds / 1000.0;
-      if (dt > 0) {
-        final v = gapRaw / dt;
-        final vmax = _isRun ? 7.0 : 22.0;
-        if (v > vmax) return;
-      }
-    }
-    _lastFixAt = nowFix;
-
-    final pt = rawPt;
-
+    // จุดแรก
     if (_track.isEmpty) {
       _track.add(pt);
       _markers.add(Marker(
@@ -355,28 +352,42 @@ class _AppMapState extends State<AppMap> {
       _markers.add(Marker(
         markerId: _runnerId,
         position: pt,
-        infoWindow: const InfoWindow(title: 'ตำแหนงปัจจุบัน'),
+        infoWindow: const InfoWindow(title: 'ตำแหน่งปัจจุบัน'),
         icon: BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueAzure),
       ));
       mapController.moveCamera(
         CameraUpdate.newCameraPosition(CameraPosition(target: pt, zoom: 16)),
       );
-    } else {
-      final prev = _track.last;
-      final d = Geolocator.distanceBetween(
-          prev.latitude, prev.longitude, pt.latitude, pt.longitude);
-      _totalMeters += d;
-      _track.add(pt);
-
-      _markers.removeWhere((m) => m.markerId == _runnerId);
-      _markers.add(Marker(
-        markerId: _runnerId,
-        position: pt,
-        infoWindow: const InfoWindow(title: 'ตำแหนงปัจจุบัน'),
-        icon: BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueAzure),
-      ));
+      setState(() {});
+      return;
     }
 
+    // ระยะจากจุดก่อนหน้า
+    final prev = _track.last;
+    final d = Geolocator.distanceBetween(
+      prev.latitude, prev.longitude, pt.latitude, pt.longitude,
+    );
+
+    if (d < 0.5) {
+      // noise เล็กมาก
+    } else if (d <= 100.0) {
+      _totalMeters += d;   // บวกระยะปกติ
+      _track.add(pt);      // เก็บจุด
+    } else {
+      // กระโดดผิดปกติ: เก็บจุดไว้แต่ไม่บวกระยะ
+      _track.add(pt);
+    }
+
+    // หมุดปัจจุบัน
+    _markers.removeWhere((m) => m.markerId == _runnerId);
+    _markers.add(Marker(
+      markerId: _runnerId,
+      position: pt,
+      infoWindow: const InfoWindow(title: 'ตำแหน่งปัจจุบัน'),
+      icon: BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueAzure),
+    ));
+
+    // วาดเส้นระหว่างวิ่ง (ถ้าเปิด)
     if (_drawRealtime) {
       _polylines = {
         Polyline(
@@ -389,7 +400,7 @@ class _AppMapState extends State<AppMap> {
       };
     }
 
-    // window speed
+    // ความเร็วช่วงสั้น ๆ
     final now = DateTime.now();
     _samples.add(_Sample(pt, now));
     final cutoff = now.subtract(Duration(seconds: _windowSec));
@@ -399,23 +410,19 @@ class _AppMapState extends State<AppMap> {
     double windowDist = 0.0;
     for (int i = 1; i < _samples.length; i++) {
       windowDist += Geolocator.distanceBetween(
-        _samples[i - 1].pt.latitude,
-        _samples[i - 1].pt.longitude,
-        _samples[i].pt.latitude,
-        _samples[i].pt.longitude,
+        _samples[i - 1].pt.latitude, _samples[i - 1].pt.longitude,
+        _samples[i].pt.latitude,   _samples[i].pt.longitude,
       );
     }
-    final windowDur =
-        _samples.isNotEmpty ? now.difference(_samples.first.t).inMilliseconds / 1000.0 : 0.0;
-    if (windowDur > 0 && windowDist > 3) {
-      _currentSpeedMs = windowDist / windowDur;
-      if (_currentSpeedMs.isFinite && _currentSpeedMs > _maxSpeedMs) {
-        _maxSpeedMs = _currentSpeedMs;
-      }
-    } else {
-      _currentSpeedMs = 0.0;
+    final windowDur = _samples.isNotEmpty
+        ? now.difference(_samples.first.t).inMilliseconds / 1000.0
+        : 0.0;
+    _currentSpeedMs = (windowDur > 0) ? (windowDist / windowDur) : 0.0;
+    if (_currentSpeedMs.isFinite && _currentSpeedMs > _maxSpeedMs) {
+      _maxSpeedMs = _currentSpeedMs;
     }
 
+    // กล้องตาม
     if (_autoFollow) {
       if (DateTime.now().difference(_lastCameraMoveAt).inMilliseconds > 250) {
         mapController.moveCamera(CameraUpdate.newLatLng(pt));
@@ -423,16 +430,19 @@ class _AppMapState extends State<AppMap> {
       }
     }
 
+    // Split ทุก 1 กม.
     while (_distanceKm >= _nextSplitKm) {
       final lapSec = _elapsedSec - _elapsedAtLastSplit;
       if (_isRun) {
-        final lapPace = _formatPaceFromDistanceTime(1000.0, lapSec);
-        await _speak(
-            'ครบกิโลเมตรที่ ${_nextSplitKm.toInt()} เวลา ${_formatHMS(lapSec)} เพซ $lapPace');
+        final pace = _formatPaceFromDistanceTime(1000.0, lapSec);
+        _showSplitToast('กิโลเมตรที่ ${_nextSplitKm.toInt()}',
+            'เวลา ${_formatHMS(lapSec)} • เพซ $pace');
+        _speak('ครบกิโลเมตรที่ ${_nextSplitKm.toInt()} เวลา ${_formatHMS(lapSec)} เพซ $pace');
       } else {
-        final lapKmh = _kmhFromDistanceTime(1000.0, lapSec);
-        await _speak(
-            'ครบกิโลเมตรที่ ${_nextSplitKm.toInt()} เวลา ${_formatHMS(lapSec)} ความเร็วเฉลี่ย ${lapKmh.toStringAsFixed(1)} กิโลเมตรต่อชั่วโมง');
+        final kmh = _kmhFromDistanceTime(1000.0, lapSec).toStringAsFixed(1);
+        _showSplitToast('กิโลเมตรที่ ${_nextSplitKm.toInt()}',
+            'เวลา ${_formatHMS(lapSec)} • ความเร็วเฉลี่ย $kmh km/h');
+        _speak('ครบกิโลเมตรที่ ${_nextSplitKm.toInt()} เวลา ${_formatHMS(lapSec)} ความเร็วเฉลี่ย $kmh กิโลเมตรต่อชั่วโมง');
       }
       _elapsedAtLastSplit = _elapsedSec;
       _nextSplitKm += 1.0;
@@ -441,6 +451,7 @@ class _AppMapState extends State<AppMap> {
     if (mounted) setState(() {});
   }
 
+  // Helpers
   double get _distanceKm => _totalMeters / 1000.0;
   double get _avgSpeedKmh =>
       _elapsedSec <= 0 ? 0.0 : (_totalMeters / _elapsedSec) * 3.6;
@@ -483,6 +494,30 @@ class _AppMapState extends State<AppMap> {
   String _kmStr(double km) => km.toStringAsFixed(km < 10 ? 2 : 1);
   String _spdStr(double kmh) => kmh.toStringAsFixed(1);
 
+  List<LatLng> _buildSavedPath(List<LatLng> src,
+      {double minGapMeters = 8, int maxPoints = 2000}) {
+    if (src.isEmpty) return [];
+    final out = <LatLng>[];
+    LatLng? last;
+    for (final p in src) {
+      if (last == null) {
+        out.add(p);
+        last = p;
+        continue;
+      }
+      final d = Geolocator.distanceBetween(
+          last.latitude, last.longitude, p.latitude, p.longitude);
+      if (d >= minGapMeters) {
+        out.add(p);
+        last = p;
+      }
+      if (out.length >= maxPoints) break;
+    }
+    if (out.isEmpty || out.last != src.last) out.add(src.last);
+    return out;
+  }
+
+  // ---------- History helpers ----------
   Future<void> _loadHistory() async {
     final prefs = await SharedPreferences.getInstance();
     final list = prefs.getStringList('runs') ?? [];
@@ -542,6 +577,8 @@ class _AppMapState extends State<AppMap> {
   void dispose() {
     _timer?.cancel();
     _posSub?.cancel();
+    _gpsWatch?.cancel();
+    _splitHideTimer?.cancel();
     _tts.stop();
     super.dispose();
   }
@@ -583,6 +620,24 @@ class _AppMapState extends State<AppMap> {
                 onCameraMoveStarted: () {
                   if (_isRunning) _autoFollow = false;
                 },
+              ),
+
+              // Split banner
+              Positioned(
+                top: 80,
+                left: 16,
+                right: 16,
+                child: IgnorePointer(
+                  child: AnimatedSlide(
+                    duration: const Duration(milliseconds: 250),
+                    offset: _splitVisible ? Offset.zero : const Offset(0, -0.1),
+                    child: AnimatedOpacity(
+                      duration: const Duration(milliseconds: 250),
+                      opacity: _splitVisible ? 1 : 0,
+                      child: _SplitBanner(title: _splitTitle, subtitle: _splitSubtitle),
+                    ),
+                  ),
+                ),
               ),
 
               if (_isRunning)
@@ -890,11 +945,11 @@ class _AppMapState extends State<AppMap> {
 
 // ---------- Model ----------
 class RunRecord {
-  final String type;
+  final String type; // 'run' หรือ 'ride'
   final DateTime start;
   final int durationSec;
-  final double distanceMeters;
-  final double maxSpeedMs;
+  final double distanceMeters; // m
+  final double maxSpeedMs;     // m/s
   final List<LatLng> path;
 
   bool get isRun => type == 'run';
@@ -1047,4 +1102,63 @@ class _HistoryMiniMapState extends State<_HistoryMiniMap> {
     } catch (_) {}
   }
 }
-  
+
+/// ====== Split banner widget ======
+class _SplitBanner extends StatelessWidget {
+  final String title;
+  final String subtitle;
+  const _SplitBanner({required this.title, required this.subtitle});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(colors: [
+          Colors.deepPurple.withOpacity(0.92),
+          Colors.indigo.withOpacity(0.92),
+        ]),
+        borderRadius: BorderRadius.circular(16),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withOpacity(0.18),
+            blurRadius: 12,
+            offset: const Offset(0, 6),
+          ),
+        ],
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      child: Row(
+        children: [
+          const CircleAvatar(
+            radius: 18,
+            backgroundColor: Colors.white,
+            child: Icon(Icons.flag, color: Colors.deepPurple),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(title,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w800,
+                    )),
+                const SizedBox(height: 2),
+                Text(
+                  subtitle,
+                  style: const TextStyle(
+                    color: Colors.white70,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
